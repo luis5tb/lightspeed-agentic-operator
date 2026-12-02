@@ -327,6 +327,11 @@ func (r *AgenticRunReconciler) handleVerification(
 			if !resumed {
 				return ctrl.Result{RequeueAfter: credentialPauseRequeueAfter}, nil
 			}
+			// resumeFromCredentialPause patches the run while clearing the
+			// pause condition. Use that refreshed object as the optimistic-lock
+			// base for the verification-in-progress patch below; the base
+			// captured at handler entry has a stale resourceVersion.
+			base = run.DeepCopy()
 			log.Info("run credential renewed, relaunching verification")
 		} else {
 			log.V(1).Info("verification already in progress, waiting")

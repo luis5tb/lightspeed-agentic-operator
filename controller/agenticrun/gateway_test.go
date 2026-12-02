@@ -11,6 +11,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -766,14 +767,160 @@ func TestResumeFromCredentialPause_ExecutionNeedsRenewedExecutionToken(t *testin
 	}
 }
 
+func TestResumeFromCredentialPause_SelectorChangeUsesNewCredentialAtSameRV(t *testing.T) {
+	run := testSpokeRun()
+	oldConfig := testGatewayCache(t, "https://gateway-spoke-{targetCluster}-exec.internal:8443")
+	selector := credentialSelectorIdentity(string(agenticv1alpha1.SandboxStepExecution), configFrom(oldConfig))
+	paused := run.DeepCopy()
+	meta.SetStatusCondition(&paused.Status.Conditions, metav1.Condition{
+		Type:   agenticv1alpha1.AgenticRunConditionCredentialsExpired,
+		Status: metav1.ConditionTrue, Reason: agenticv1alpha1.ReasonCredentialsExpired,
+		Message: credentialPauseMessage(&credentialWaitError{
+			secretName: runTokenSecretName(string(run.UID)), secretRV: "42", selector: selector,
+			reason: "missing execution credential",
+		}),
+	})
+	secret := testRunTokenSecret(run, "42")
+	secret.Data[runTokenKey] = []byte("read-token")
+	delete(secret.Data, runExecutionTokenKey)
+	r, _ := newCredentialPauseReconciler(t, paused, secret)
+	r.Config = oldConfig
+
+	// Hot-reload configuration to remove the separate execution gateway. The
+	// execution step now selects token-a at the read endpoint. It is valid at
+	// the same Secret RV, so selector change—not a Secret rewrite—must resume.
+	newConfig := testGatewayCache(t)
+	r.Config = newConfig
+	resumed, err := r.resumeFromCredentialPause(context.Background(), paused, string(agenticv1alpha1.SandboxStepExecution))
+	if err != nil {
+		t.Fatalf("resume after selector change: %v", err)
+	}
+	if !resumed {
+		t.Fatal("valid newly selected token-a did not resume at unchanged resourceVersion")
+	}
+	stored := &agenticv1alpha1.AgenticRun{}
+	if err := r.Get(context.Background(), client.ObjectKeyFromObject(run), stored); err != nil {
+		t.Fatalf("get run after selector-change resume: %v", err)
+	}
+	if credentialPauseActive(stored) {
+		t.Fatal("CredentialsExpired condition remains after selector-change resume")
+	}
+}
+
+func TestHandleVerification_CredentialPauseResumeRelaunch(t *testing.T) {
+	run := testSpokeRun()
+	run.Generation = 1
+	run.Status.Conditions = []metav1.Condition{
+		{Type: agenticv1alpha1.AgenticRunConditionAnalyzed, Status: metav1.ConditionTrue, Reason: reasonComplete, ObservedGeneration: 1},
+		{Type: agenticv1alpha1.AgenticRunConditionExecuted, Status: metav1.ConditionTrue, Reason: reasonComplete, ObservedGeneration: 1},
+	}
+	secret := testRunTokenSecret(run, "")
+	secret.Data[runTokenKey] = []byte("old-token")
+	r, fc := newCredentialPauseReconciler(t, run)
+	if err := fc.Create(context.Background(), secret); err != nil {
+		t.Fatalf("create initial run-token Secret: %v", err)
+	}
+	storedSecret := &corev1.Secret{}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(secret), storedSecret); err != nil {
+		t.Fatalf("get initial run-token Secret: %v", err)
+	}
+	r.Config = testGatewayCache(t)
+	agent := newTestAgentCaller()
+	agent.verifyErr = &credentialWaitError{
+		secretName: runTokenSecretName(string(run.UID)), secretRV: storedSecret.ResourceVersion,
+		selector: credentialSelectorIdentity(string(agenticv1alpha1.SandboxStepVerification), configFrom(r.Config)),
+		reason:   "renewal required",
+	}
+	r.Agent = agent
+	resolved := &resolvedWorkflow{Verification: &resolvedStep{Agent: testSMAgent(), LLM: testLLMForManager()}}
+	policy := testAutoApprovePolicy()
+	currentRun := func() *agenticv1alpha1.AgenticRun {
+		t.Helper()
+		current := &agenticv1alpha1.AgenticRun{}
+		if err := fc.Get(context.Background(), client.ObjectKeyFromObject(run), current); err != nil {
+			t.Fatalf("get run: %v", err)
+		}
+		return current
+	}
+
+	result, err := r.handleVerification(context.Background(), currentRun(), resolved, nil, policy)
+	if err != nil {
+		t.Fatalf("initial verification pause: %v", err)
+	}
+	if result.RequeueAfter != credentialPauseRequeueAfter {
+		t.Fatalf("initial verification pause requeue = %s", result.RequeueAfter)
+	}
+	if !credentialPauseActive(currentRun()) {
+		t.Fatal("verification should be paused pending credential renewal")
+	}
+
+	// Renewal changes the Secret RV; the next real handler pass must clear the
+	// pause, patch Verified=Unknown with a fresh optimistic-lock base, and
+	// invoke verification once more.
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(secret), storedSecret); err != nil {
+		t.Fatalf("get run-token Secret before renewal: %v", err)
+	}
+	storedSecret.Data[runTokenKey] = []byte("renewed-token")
+	if err := fc.Update(context.Background(), storedSecret); err != nil {
+		t.Fatalf("update renewed credential: %v", err)
+	}
+	if err := fc.Get(context.Background(), client.ObjectKeyFromObject(secret), storedSecret); err != nil {
+		t.Fatalf("get renewed run-token Secret: %v", err)
+	}
+	if storedSecret.ResourceVersion == agent.verifyErr.(*credentialWaitError).secretRV {
+		t.Fatalf("renewal did not change Secret resourceVersion: still %q", storedSecret.ResourceVersion)
+	}
+	agent.verifyErr = nil
+	result, err = r.handleVerification(context.Background(), currentRun(), resolved, nil, policy)
+	if err != nil {
+		t.Fatalf("verification resume/relaunch: %v", err)
+	}
+	if result.Requeue || result.RequeueAfter != 0 {
+		t.Fatalf("verification resume unexpectedly requeued: %+v", result)
+	}
+	resumed := currentRun()
+	if credentialPauseActive(resumed) {
+		t.Fatal("CredentialsExpired condition should be cleared after renewal")
+	}
+	if verified := findCondition(resumed, agenticv1alpha1.AgenticRunConditionVerified); verified == nil || verified.Status != metav1.ConditionUnknown {
+		t.Fatalf("verification was not relaunched after renewal: %+v", verified)
+	}
+
+	// A later reconcile uses a freshly read run. Verification is now already
+	// in progress, so this retry must wait for the launched sandbox rather than
+	// launching another one or recreating the credential pause.
+	retryResult, err := r.handleVerification(context.Background(), currentRun(), resolved, nil, policy)
+	if err != nil {
+		t.Fatalf("post-launch verification retry: %v", err)
+	}
+	if retryResult.Requeue || retryResult.RequeueAfter != 0 {
+		t.Fatalf("post-launch verification retry unexpectedly requeued: %+v", retryResult)
+	}
+	if agent.verifyCalls != 2 {
+		t.Fatalf("verification calls after post-launch retry = %d, want exactly 2 (initial wait + one successful launch)", agent.verifyCalls)
+	}
+	if credentialPauseActive(currentRun()) {
+		t.Fatal("post-launch verification retry recreated the credential pause")
+	}
+}
+
 func TestCredentialPauseMessage_RoundTrip(t *testing.T) {
-	waitErr := &credentialWaitError{secretName: "ls-run-token-x", secretRV: "77", reason: "missing key"}
+	waitErr := &credentialWaitError{secretName: "ls-run-token-x", secretRV: "77", selector: "token-a:abc123", reason: "missing key"}
 	msg := credentialPauseMessage(waitErr)
 	if got := observedRVFromMessage(msg); got != "77" {
 		t.Errorf("observedRVFromMessage = %q, want 77 (message %q)", got, msg)
 	}
+	if got := selectorFromMessage(msg); got != waitErr.selector {
+		t.Errorf("selectorFromMessage = %q, want %q", got, waitErr.selector)
+	}
+	if strings.Contains(msg, "gateway-system.svc") || strings.Contains(msg, "https://") || strings.Contains(msg, "token-value") {
+		t.Errorf("condition message must not expose endpoint or credential data: %q", msg)
+	}
 	if got := observedRVFromMessage("externally written message"); got != "" {
 		t.Errorf("unparseable message should yield %q, got %q", "", got)
+	}
+	if got := selectorFromMessage("legacy condition (observed resourceVersion \"77\")"); got != "" {
+		t.Errorf("legacy condition selector = %q, want absent", got)
 	}
 }
 

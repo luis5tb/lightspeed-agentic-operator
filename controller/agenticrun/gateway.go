@@ -2,6 +2,8 @@ package agenticrun
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	stderrors "errors"
 	"fmt"
 	"strings"
@@ -58,7 +60,8 @@ const (
 	// observedRVFormat embeds the run-token Secret's resourceVersion in the
 	// CredentialsExpired condition message so the controller can detect
 	// renewal (a changed resourceVersion) and re-attempt the paused step.
-	observedRVFormat = "(observed resourceVersion %q)"
+	observedRVFormat       = "(observed resourceVersion %q)"
+	observedSelectorFormat = " (credential selector %q)"
 
 	ErrGetRunTokenSecret = "get run-token Secret"
 )
@@ -103,6 +106,7 @@ func runTokenSecretName(runUID string) string {
 type credentialWaitError struct {
 	secretName string
 	secretRV   string
+	selector   string
 	reason     string
 }
 
@@ -127,10 +131,11 @@ func credentialWaitFromError(err error) *credentialWaitError {
 func validateRunTokenSecret(ctx context.Context, c client.Client, namespace string, run *agenticv1alpha1.AgenticRun, step string, cfg *configuration.Config) (string, error) {
 	secretName := runTokenSecretName(string(run.UID))
 	_, tokenKey := gatewayCredentialForStep(step, cfg)
+	selector := credentialSelectorIdentity(step, cfg)
 	secret := &corev1.Secret{}
 	if err := c.Get(ctx, types.NamespacedName{Name: secretName, Namespace: namespace}, secret); err != nil {
 		if apierrors.IsNotFound(err) {
-			return "", &credentialWaitError{secretName: secretName, reason: "Secret not found"}
+			return "", &credentialWaitError{secretName: secretName, selector: selector, reason: "Secret not found"}
 		}
 		return "", fmt.Errorf("%s %s: %w", ErrGetRunTokenSecret, secretName, err)
 	}
@@ -139,6 +144,7 @@ func validateRunTokenSecret(ctx context.Context, c client.Client, namespace stri
 		return secret.ResourceVersion, &credentialWaitError{
 			secretName: secretName,
 			secretRV:   secret.ResourceVersion,
+			selector:   selector,
 			reason:     fmt.Sprintf("missing or empty key %q", tokenKey),
 		}
 	}
@@ -146,6 +152,7 @@ func validateRunTokenSecret(ctx context.Context, c client.Client, namespace stri
 		return secret.ResourceVersion, &credentialWaitError{
 			secretName: secretName,
 			secretRV:   secret.ResourceVersion,
+			selector:   selector,
 			reason:     fmt.Sprintf("label %s = %q, want run UID %q", LabelAgenticRun, got, want),
 		}
 	}
@@ -153,6 +160,7 @@ func validateRunTokenSecret(ctx context.Context, c client.Client, namespace stri
 		return secret.ResourceVersion, &credentialWaitError{
 			secretName: secretName,
 			secretRV:   secret.ResourceVersion,
+			selector:   selector,
 			reason:     fmt.Sprintf("label %s = %q, want target cluster %q", LabelSpokeCluster, got, want),
 		}
 	}
@@ -204,6 +212,15 @@ func gatewayCredentialForStep(step string, cfg *configuration.Config) (serverURL
 		tokenKey = runExecutionTokenKey
 	}
 	return serverURLTemplate, tokenKey
+}
+
+// credentialSelectorIdentity captures the selected token key and a hash of
+// its endpoint template. The identity is stored in a condition message, so it
+// must not expose endpoint configuration (or credential contents).
+func credentialSelectorIdentity(step string, cfg *configuration.Config) string {
+	endpoint, tokenKey := gatewayCredentialForStep(step, cfg)
+	digest := sha256.Sum256([]byte(endpoint))
+	return tokenKey + ":" + hex.EncodeToString(digest[:])
 }
 
 // mountGatewayCredentials mounts the gateway serving CA and only the selected
@@ -259,7 +276,11 @@ func trustedTargetLabels(cfg *configuration.Config, run *agenticv1alpha1.Agentic
 // credentialPauseMessage renders a CredentialsExpired condition message that
 // embeds the observed run-token Secret resourceVersion for renewal detection.
 func credentialPauseMessage(err *credentialWaitError) string {
-	return fmt.Sprintf("%s "+observedRVFormat, err.Error(), err.secretRV)
+	message := fmt.Sprintf("%s "+observedRVFormat, err.Error(), err.secretRV)
+	if err.selector != "" {
+		message += fmt.Sprintf(observedSelectorFormat, err.selector)
+	}
+	return message
 }
 
 // observedRVFromMessage extracts the resourceVersion embedded by
@@ -272,6 +293,23 @@ func observedRVFromMessage(message string) string {
 	}
 	rest := message[idx+len("(observed resourceVersion \""):]
 	end := strings.Index(rest, "\"")
+	if end < 0 {
+		return ""
+	}
+	return rest[:end]
+}
+
+// selectorFromMessage extracts the opaque, non-secret selector identity added
+// by this controller. Older condition messages have no selector and retain
+// their resourceVersion-only resume behavior.
+func selectorFromMessage(message string) string {
+	const marker = "(credential selector \""
+	idx := strings.LastIndex(message, marker)
+	if idx < 0 {
+		return ""
+	}
+	rest := message[idx+len(marker):]
+	end := strings.Index(rest, "\")")
 	if end < 0 {
 		return ""
 	}

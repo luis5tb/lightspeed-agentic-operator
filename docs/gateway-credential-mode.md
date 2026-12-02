@@ -102,7 +102,13 @@ The external credential adapter watches this condition to surface `AUTH_REQUIRED
 the caller and rewrites `ls-run-token-{run UID}`. The controller re-attempts
 the paused step once that Secret's resourceVersion changes (the observed
 resourceVersion is embedded in the condition message; the token value is
-never logged or exposed). The condition does not participate in phase
+never logged or exposed). The condition also records the selected key and an
+opaque hash of the selected gateway endpoint. If configuration changes the
+selector while the run is paused, a valid credential for the new selector
+resumes the step without requiring an otherwise unnecessary Secret rewrite.
+Endpoint URLs and credential values are not included in this metadata. Legacy
+condition messages without selector metadata retain resourceVersion-only
+resume behavior. The condition does not participate in phase
 derivation; the step condition stays `Unknown` (in progress) while paused.
 
 Resume latency: detection of renewal is poll-based — the worst case is one

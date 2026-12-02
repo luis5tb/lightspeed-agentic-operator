@@ -84,9 +84,15 @@ func (r *AgenticRunReconciler) resumeFromCredentialPause(ctx context.Context, ru
 		logf.FromContext(ctx).V(1).Info("run credential still not ready", "error", err.Error())
 		return false, nil
 	}
-	if rv == observedRVFromMessage(cond.Message) {
+	selectorChanged := false
+	if recorded := selectorFromMessage(cond.Message); recorded != "" {
+		selectorChanged = recorded != credentialSelectorIdentity(step, configFrom(r.Config))
+	}
+	if !selectorChanged && rv == observedRVFromMessage(cond.Message) {
 		// Secret unchanged since the pause was recorded — the renewed
-		// credential has not landed yet.
+		// credential has not landed yet. A changed selector is an
+		// independent resume signal: validation above checked the newly
+		// selected key and labels, even when the Secret RV did not change.
 		return false, nil
 	}
 

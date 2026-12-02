@@ -23,18 +23,22 @@ import (
 	"github.com/openshift/lightspeed-agentic-operator/pkg/configuration"
 )
 
-func testGatewayCache(t *testing.T) *configuration.Cache {
+func testGatewayCache(t *testing.T, executionTemplate ...string) *configuration.Cache {
 	t.Helper()
 	c := &configuration.Cache{}
+	data := map[string]string{
+		configuration.KeySandboxMode:              "bare-pod",
+		configuration.KeySandboxCredentialMode:    configuration.CredentialModeGateway,
+		configuration.KeyGatewayServerURLTemplate: "https://gateway-spoke-{targetCluster}.gateway-system.svc.cluster.local:8443",
+		configuration.KeyGatewayCASecret:          "gateway-serving-ca",
+		configuration.KeySandboxPodSpec:           `{"containers":[{"name":"agent","image":"registry.example.com/agent:latest","ports":[{"containerPort":8080}]}]}`,
+	}
+	if len(executionTemplate) > 0 {
+		data[configuration.KeyGatewayExecutionServerURLTemplate] = executionTemplate[0]
+	}
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: configuration.ConfigMapName},
-		Data: map[string]string{
-			configuration.KeySandboxMode:              "bare-pod",
-			configuration.KeySandboxCredentialMode:    configuration.CredentialModeGateway,
-			configuration.KeyGatewayServerURLTemplate: "https://gateway-spoke-{targetCluster}.gateway-system.svc.cluster.local:8443",
-			configuration.KeyGatewayCASecret:          "gateway-serving-ca",
-			configuration.KeySandboxPodSpec:           `{"containers":[{"name":"agent","image":"registry.example.com/agent:latest","ports":[{"containerPort":8080}]}]}`,
-		},
+		Data:       data,
 	}
 	if err := c.OnConfigMapChange(context.Background(), cm); err != nil {
 		t.Fatalf("testGatewayCache: OnConfigMapChange failed: %v", err)
@@ -63,7 +67,7 @@ func testRunTokenSecret(run *agenticv1alpha1.AgenticRun, resourceVersion string)
 
 func TestBuildGatewaySandboxKubeconfig(t *testing.T) {
 	data, err := buildGatewaySandboxKubeconfig(
-		"https://gateway-spoke-{targetCluster}.gateway-system.svc.cluster.local:8443", "east-spoke")
+		"https://gateway-spoke-{targetCluster}.gateway-system.svc.cluster.local:8443", "east-spoke", runTokenKey)
 	if err != nil {
 		t.Fatalf("buildGatewaySandboxKubeconfig failed: %v", err)
 	}
@@ -123,7 +127,7 @@ func TestValidateRunTokenSecret_HappyPath(t *testing.T) {
 		WithObjects(testRunTokenSecret(run, "101")).
 		Build()
 
-	rv, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run)
+	rv, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run, "analysis", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -136,7 +140,7 @@ func TestValidateRunTokenSecret_Missing(t *testing.T) {
 	run := testSpokeRun()
 	fc := fake.NewClientBuilder().WithScheme(testScheme()).Build()
 
-	_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run)
+	_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run, "analysis", nil)
 	if err == nil {
 		t.Fatal("expected error for missing Secret")
 	}
@@ -152,7 +156,7 @@ func TestValidateRunTokenSecret_MissingKey(t *testing.T) {
 	delete(secret.Data, runTokenKey)
 	fc := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(secret).Build()
 
-	_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run)
+	_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run, "analysis", nil)
 	var wait *credentialWaitError
 	if !errors.As(err, &wait) {
 		t.Fatalf("expected credentialWaitError, got %T: %v", err, err)
@@ -172,13 +176,32 @@ func TestValidateRunTokenSecret_EmptyTokenValue(t *testing.T) {
 	secret.Data[runTokenKey] = []byte{}
 	fc := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(secret).Build()
 
-	_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run)
+	_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run, "analysis", nil)
 	var wait *credentialWaitError
 	if !errors.As(err, &wait) {
 		t.Fatalf("expected credentialWaitError, got %T: %v", err, err)
 	}
 	if !strings.Contains(wait.Error(), runTokenKey) {
 		t.Errorf("error should mention the key %q, got %q", runTokenKey, wait.Error())
+	}
+}
+
+func TestValidateRunTokenSecret_ExecutionRequiresExecutionToken(t *testing.T) {
+	run := testSpokeRun()
+	secret := testRunTokenSecret(run, "42")
+	fc := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(secret).Build()
+	cfg := testGatewayCache(t, "https://gateway-spoke-{targetCluster}-exec.gateway-system.svc.cluster.local:8443").Get()
+
+	rv, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run, "execution", cfg)
+	var wait *credentialWaitError
+	if !errors.As(err, &wait) {
+		t.Fatalf("expected credentialWaitError, got %T: %v", err, err)
+	}
+	if rv != "42" || wait.secretRV != "42" {
+		t.Errorf("missing execution key resourceVersion = %q, wait RV = %q; want both 42", rv, wait.secretRV)
+	}
+	if !strings.Contains(wait.Error(), runExecutionTokenKey) {
+		t.Errorf("error should mention missing key %q, got %q", runExecutionTokenKey, wait.Error())
 	}
 }
 
@@ -208,7 +231,7 @@ func TestValidateRunTokenSecret_LabelMismatch(t *testing.T) {
 			tt.mutate(secret)
 			fc := fake.NewClientBuilder().WithScheme(testScheme()).WithObjects(secret).Build()
 
-			_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run)
+			_, err := validateRunTokenSecret(context.Background(), fc, "test-ns", run, "analysis", nil)
 			var wait *credentialWaitError
 			if !errors.As(err, &wait) {
 				t.Fatalf("expected credentialWaitError, got %T: %v", err, err)
@@ -222,7 +245,7 @@ func TestValidateRunTokenSecret_LabelMismatch(t *testing.T) {
 func TestMountGatewayCredentials(t *testing.T) {
 	podSpec := &corev1.PodSpec{Containers: []corev1.Container{{Name: "agent"}}}
 
-	mountGatewayCredentials(podSpec, "gateway-serving-ca", "ls-run-token-uid")
+	mountGatewayCredentials(podSpec, "gateway-serving-ca", "ls-run-token-uid", runTokenKey)
 
 	volumes := map[string]corev1.Volume{}
 	for _, v := range podSpec.Volumes {
@@ -241,6 +264,9 @@ func TestMountGatewayCredentials(t *testing.T) {
 	}
 	if tokenVol.Secret == nil || tokenVol.Secret.SecretName != "ls-run-token-uid" {
 		t.Errorf("run-identity volume source = %v", tokenVol.VolumeSource)
+	}
+	if got := tokenVol.Secret.Items; len(got) != 1 || got[0].Key != runTokenKey || got[0].Path != runTokenKey {
+		t.Errorf("run-identity Secret items = %v, want only %s mapped to itself", got, runTokenKey)
 	}
 
 	mounts := map[string]corev1.VolumeMount{}
@@ -401,6 +427,9 @@ func TestCreate_GatewaySpokeRun(t *testing.T) {
 	if got := volumes[runIdentityVolume].Secret.SecretName; got != runTokenSecretName(string(run.UID)) {
 		t.Errorf("run-identity volume secret = %q, want %q", got, runTokenSecretName(string(run.UID)))
 	}
+	if got := volumes[runIdentityVolume].Secret.Items; len(got) != 1 || got[0].Key != runTokenKey || got[0].Path != runTokenKey {
+		t.Errorf("analysis run-identity Secret items = %v, want only %s mapped to itself", got, runTokenKey)
+	}
 	mounts := map[string]corev1.VolumeMount{}
 	for _, m := range pod.Spec.Containers[0].VolumeMounts {
 		mounts[m.Name] = m
@@ -418,6 +447,144 @@ func TestCreate_GatewaySpokeRun(t *testing.T) {
 	}
 	if !foundEnv {
 		t.Error("pod missing KUBECONFIG env var")
+	}
+}
+
+func TestCreate_GatewayNonExecutionStepsProjectReadTokenOnly(t *testing.T) {
+	for _, step := range []string{"analysis", "verification", "escalation"} {
+		t.Run(step, func(t *testing.T) {
+			run := testSpokeRun()
+			hubFC := fake.NewClientBuilder().WithScheme(testScheme()).
+				WithObjects(testReaderCRB(), testRunTokenSecret(run, "101")).Build()
+			mgr := newTestSandboxManager(hubFC, testGatewayCache(t))
+
+			name, err := mgr.Create(context.Background(), seedSandboxRun(t, mgr, run), step, testSMAgent(), testLLMForManager(), nil, 15*time.Minute, nil)
+			if err != nil {
+				t.Fatalf("Create %s sandbox failed: %v", step, err)
+			}
+			var pod corev1.Pod
+			if err := hubFC.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "test-ns"}, &pod); err != nil {
+				t.Fatalf("get sandbox pod: %v", err)
+			}
+			for _, volume := range pod.Spec.Volumes {
+				if volume.Name != runIdentityVolume {
+					continue
+				}
+				items := volume.Secret.Items
+				if len(items) != 1 || items[0].Key != runTokenKey || items[0].Path != runTokenKey {
+					t.Errorf("run-identity Secret items = %v, want only %s mapped to itself", items, runTokenKey)
+				}
+				return
+			}
+			t.Fatalf("pod missing %s volume", runIdentityVolume)
+		})
+	}
+}
+
+func TestCreate_GatewayExecutionUsesExecutionCredential(t *testing.T) {
+	run := testSpokeRun()
+	secret := testRunTokenSecret(run, "101")
+	secret.Data[runExecutionTokenKey] = []byte("execution-token-value")
+	hubFC := fake.NewClientBuilder().WithScheme(testScheme()).
+		WithObjects(testReaderCRB(), secret).Build()
+	cfg := testGatewayCache(t, "https://gateway-spoke-{targetCluster}-exec.gateway-system.svc.cluster.local:8443")
+	mgr := newTestSandboxManager(hubFC, cfg)
+
+	name, err := mgr.Create(context.Background(), seedSandboxRun(t, mgr, run), "execution", testSMAgent(), testLLMForManager(), nil, 15*time.Minute, nil)
+	if err != nil {
+		t.Fatalf("Create execution sandbox failed: %v", err)
+	}
+
+	var kcSecret corev1.Secret
+	if err := hubFC.Get(context.Background(), types.NamespacedName{Name: sandboxKubeconfigSecretName(string(run.UID), "execution"), Namespace: "test-ns"}, &kcSecret); err != nil {
+		t.Fatalf("get execution kubeconfig Secret: %v", err)
+	}
+	parsedKC, err := clientcmd.Load(kcSecret.Data[spokeKubeconfigFileName])
+	if err != nil {
+		t.Fatalf("parse execution kubeconfig: %v", err)
+	}
+	cluster := parsedKC.Clusters[parsedKC.Contexts[parsedKC.CurrentContext].Cluster]
+	if got, want := cluster.Server, "https://gateway-spoke-test-spoke-exec.gateway-system.svc.cluster.local:8443"; got != want {
+		t.Errorf("execution gateway server = %q, want %q", got, want)
+	}
+	authInfo := parsedKC.AuthInfos[parsedKC.Contexts[parsedKC.CurrentContext].AuthInfo]
+	if got, want := authInfo.TokenFile, runIdentityMountPath+"/"+runExecutionTokenKey; got != want {
+		t.Errorf("execution tokenFile = %q, want %q", got, want)
+	}
+
+	var pod corev1.Pod
+	if err := hubFC.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "test-ns"}, &pod); err != nil {
+		t.Fatalf("get execution sandbox pod: %v", err)
+	}
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name != runIdentityVolume {
+			continue
+		}
+		items := volume.Secret.Items
+		if len(items) != 1 || items[0].Key != runExecutionTokenKey || items[0].Path != runExecutionTokenKey {
+			t.Errorf("execution run-identity Secret items = %v, want only %s mapped to itself", items, runExecutionTokenKey)
+		}
+		return
+	}
+	t.Fatalf("pod missing %s volume", runIdentityVolume)
+}
+
+func TestCreate_GatewayExecutionFallsBackToReadCredentialWithoutTemplate(t *testing.T) {
+	run := testSpokeRun()
+	hubFC := fake.NewClientBuilder().WithScheme(testScheme()).
+		WithObjects(testReaderCRB(), testRunTokenSecret(run, "101")).Build()
+	mgr := newTestSandboxManager(hubFC, testGatewayCache(t))
+
+	name, err := mgr.Create(context.Background(), seedSandboxRun(t, mgr, run), "execution", testSMAgent(), testLLMForManager(), nil, 15*time.Minute, nil)
+	if err != nil {
+		t.Fatalf("Create execution sandbox failed: %v", err)
+	}
+	var kcSecret corev1.Secret
+	if err := hubFC.Get(context.Background(), types.NamespacedName{Name: sandboxKubeconfigSecretName(string(run.UID), "execution"), Namespace: "test-ns"}, &kcSecret); err != nil {
+		t.Fatalf("get execution kubeconfig Secret: %v", err)
+	}
+	parsedKC, err := clientcmd.Load(kcSecret.Data[spokeKubeconfigFileName])
+	if err != nil {
+		t.Fatalf("parse execution kubeconfig: %v", err)
+	}
+	cluster := parsedKC.Clusters[parsedKC.Contexts[parsedKC.CurrentContext].Cluster]
+	if got, want := cluster.Server, "https://gateway-spoke-test-spoke.gateway-system.svc.cluster.local:8443"; got != want {
+		t.Errorf("execution gateway server = %q, want %q", got, want)
+	}
+	authInfo := parsedKC.AuthInfos[parsedKC.Contexts[parsedKC.CurrentContext].AuthInfo]
+	if got, want := authInfo.TokenFile, runIdentityMountPath+"/"+runTokenKey; got != want {
+		t.Errorf("execution tokenFile = %q, want %q", got, want)
+	}
+	var pod corev1.Pod
+	if err := hubFC.Get(context.Background(), types.NamespacedName{Name: name, Namespace: "test-ns"}, &pod); err != nil {
+		t.Fatalf("get execution sandbox pod: %v", err)
+	}
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name != runIdentityVolume {
+			continue
+		}
+		items := volume.Secret.Items
+		if len(items) != 1 || items[0].Key != runTokenKey || items[0].Path != runTokenKey {
+			t.Errorf("execution run-identity Secret items = %v, want only %s mapped to itself", items, runTokenKey)
+		}
+		return
+	}
+	t.Fatalf("pod missing %s volume", runIdentityVolume)
+}
+
+func TestCreate_GatewayExecutionMissingExecutionTokenPauses(t *testing.T) {
+	run := testSpokeRun()
+	hubFC := fake.NewClientBuilder().WithScheme(testScheme()).
+		WithObjects(testReaderCRB(), testRunTokenSecret(run, "101")).Build()
+	mgr := newTestSandboxManager(hubFC, testGatewayCache(t, "https://gateway-spoke-{targetCluster}-exec.gateway-system.svc.cluster.local:8443"))
+
+	_, err := mgr.Create(context.Background(), seedSandboxRun(t, mgr, run), "execution", testSMAgent(), testLLMForManager(), nil, 15*time.Minute, nil)
+	var wait *credentialWaitError
+	if !errors.As(err, &wait) {
+		t.Fatalf("expected credentialWaitError, got %T: %v", err, err)
+	}
+	if !strings.Contains(wait.Error(), runExecutionTokenKey) {
+		t.Errorf("credential wait error should identify missing key %q: %v", runExecutionTokenKey, wait)
 	}
 }
 
@@ -541,7 +708,7 @@ func TestResumeFromCredentialPause(t *testing.T) {
 			stampCredentialsExpired(t, paused, tt.pausedRV)
 			r, fc := newCredentialPauseReconciler(t, paused, objs...)
 
-			resumed, err := r.resumeFromCredentialPause(context.Background(), paused)
+			resumed, err := r.resumeFromCredentialPause(context.Background(), paused, "analysis")
 			if err != nil {
 				t.Fatalf("resumeFromCredentialPause failed: %v", err)
 			}
@@ -559,6 +726,41 @@ func TestResumeFromCredentialPause(t *testing.T) {
 			}
 			if !tt.wantResumed && cond == nil {
 				t.Error("condition should remain while paused")
+			}
+		})
+	}
+}
+
+func TestResumeFromCredentialPause_ExecutionNeedsRenewedExecutionToken(t *testing.T) {
+	run := testSpokeRun()
+	cfg := testGatewayCache(t, "https://gateway-spoke-{targetCluster}-exec.gateway-system.svc.cluster.local:8443")
+	tests := []struct {
+		name           string
+		secretRV       string
+		includeExecKey bool
+		wantResumed    bool
+	}{
+		{name: "new resourceVersion without execution key stays paused", secretRV: "43", wantResumed: false},
+		{name: "unchanged resourceVersion with execution key stays paused", secretRV: "42", includeExecKey: true, wantResumed: false},
+		{name: "new resourceVersion with execution key resumes", secretRV: "43", includeExecKey: true, wantResumed: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secret := testRunTokenSecret(run, tt.secretRV)
+			if tt.includeExecKey {
+				secret.Data[runExecutionTokenKey] = []byte("execution-token-value")
+			}
+			paused := run.DeepCopy()
+			stampCredentialsExpired(t, paused, "42")
+			r, _ := newCredentialPauseReconciler(t, paused, secret)
+			r.Config = cfg
+
+			resumed, err := r.resumeFromCredentialPause(context.Background(), paused, "execution")
+			if err != nil {
+				t.Fatalf("resumeFromCredentialPause failed: %v", err)
+			}
+			if resumed != tt.wantResumed {
+				t.Fatalf("resumed = %v, want %v", resumed, tt.wantResumed)
 			}
 		})
 	}
@@ -606,7 +808,7 @@ func TestResumeFromCredentialPause_ModeFlipToSpokeSA(t *testing.T) {
 			r, fc := newCredentialPauseReconciler(t, paused)
 			r.Config = tt.config
 
-			resumed, err := r.resumeFromCredentialPause(context.Background(), paused)
+			resumed, err := r.resumeFromCredentialPause(context.Background(), paused, "analysis")
 			if err != nil {
 				t.Fatalf("resumeFromCredentialPause failed: %v", err)
 			}

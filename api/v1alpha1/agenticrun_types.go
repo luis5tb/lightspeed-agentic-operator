@@ -54,6 +54,13 @@ const (
 // so it is intentionally outside the console SYNC block above.
 const ReasonVerificationFailed = "VerificationFailed"
 
+// ReasonCredentialsExpired is the reason set on the CredentialsExpired
+// condition when the run's spoke credential is missing, mislabeled, or was
+// rejected and the run is paused waiting for renewal. It is a cross-file
+// contract: the controller writes it and an external credential adapter maps
+// it to AUTH_REQUIRED. Not consumed by DerivePhase.
+const ReasonCredentialsExpired = "CredentialsExpired"
+
 // DerivePhase computes the display phase from conditions. Conditions are
 // the source of truth; this function maps them to a human-friendly phase
 // for display in CLI, console, and controller routing.
@@ -264,6 +271,18 @@ const (
 	// (Reason=NotReported). It is advisory only: it never fails the run and does not
 	// participate in phase derivation.
 	AgenticRunConditionTokenUsageReported string = "TokenUsageReported"
+	// AgenticRunConditionCredentialsExpired indicates the sandbox's spoke
+	// credential was rejected or expired and the run is paused waiting for a
+	// renewed credential. Status=True while waiting.
+	//
+	// Contract: set only in gateway credential mode (sandbox-credential-mode:
+	// gateway). An external credential adapter watches this condition to surface
+	// AUTH_REQUIRED to the caller and rewrites the run-token Secret
+	// (ls-run-token-{run UID}, key token-a, bound by the hub.openshift.io/
+	// agentic-run and hub.openshift.io/spoke-cluster labels). The controller
+	// re-attempts the paused step once that Secret's resourceVersion changes.
+	// It does not participate in phase derivation.
+	AgenticRunConditionCredentialsExpired string = "CredentialsExpired"
 )
 
 // Reasons for the TokenUsageReported condition.
